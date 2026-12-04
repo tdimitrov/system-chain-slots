@@ -1,0 +1,15 @@
+[package]
+name = "missed-aura-slots"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+blake2 = "0.10"
+bs58 = "0.5"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2", features = ["json"] }
