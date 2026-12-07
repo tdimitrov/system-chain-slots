@@ -2,7 +2,8 @@
 //!
 //! Follows the finalized chain of each parachain. A gap in the slot numbers of two
 //! consecutive finalized blocks means the slots in between were missed; the expected
-//! author of slot S is authorities[S % authorities.len()].
+//! author of slot S is authorities[S % authorities.len()]. On chains with several blocks
+//! per slot, a slot with fewer blocks than usual is reported as short.
 
 use blake2::{Blake2b512, Digest};
 use chrono::DateTime;
@@ -10,6 +11,7 @@ use clap::Parser;
 use rpc::{aura_slot, block_number, hex_bytes, rpc, str_of};
 use serde_json::json;
 use std::{
+    collections::{BTreeMap, VecDeque},
     thread,
     time::{Duration, Instant},
 };
@@ -74,6 +76,8 @@ const BATCH: u64 = 10;
 const MAX_GAP_LINES: u64 = 100;
 /// How often each chain logs a status line
 const STATUS_INTERVAL: Duration = Duration::from_secs(60);
+/// Completed slots needed before the usual number of blocks per slot is trusted
+const MIN_SLOTS: u64 = 10;
 
 #[derive(Parser)]
 #[command(about = "Report missed Aura slots on Polkadot and Kusama system chains")]
@@ -81,7 +85,8 @@ struct Args {
     /// Chains to watch (default: all)
     #[arg(long, num_args = 1.., value_name = "CHAIN")]
     chains: Vec<String>,
-    /// Start this many blocks behind the finalized head
+    /// Start this many blocks behind the finalized head (the time covered depends on
+    /// the chain's block time)
     #[arg(long, default_value_t = 0)]
     back: u64,
     /// Exit after catching up instead of watching
@@ -113,6 +118,13 @@ struct Chain {
     next: u64,
     /// Slot and hash of the last processed block
     prev: Option<(u64, String)>,
+    /// Slot in progress: (slot, blocks so far, first block, hash of the block before it).
+    /// None in the slot we joined, which is partial by construction.
+    cur: Option<(u64, u64, u64, String)>,
+    /// Completed slots not yet checked for being short, same layout as `cur`
+    pending: VecDeque<(u64, u64, u64, String)>,
+    /// Number of completed slots by block count; the most common count is the expected one
+    counts: BTreeMap<u64, u64>,
     /// Totals since start, for the status line
     stats: Stats,
     last_status: Option<Instant>,
@@ -122,6 +134,7 @@ struct Chain {
 struct Stats {
     blocks: u64,
     missed_slots: u64,
+    short_slots: u64,
 }
 
 impl Chain {
@@ -144,6 +157,9 @@ impl Chain {
             slot_ms: slot_duration_ms,
             next: 0,
             prev: None,
+            cur: None,
+            pending: VecDeque::new(),
+            counts: BTreeMap::new(),
             stats: Stats::default(),
             last_status: None,
         };
@@ -197,11 +213,23 @@ impl Chain {
                 let slot = aura_slot(header)?;
                 let hash = str_of(hash)?;
                 debug!(chain = self.name, number, slot, hash, "finalized block");
-                if let Some((prev_slot, prev_hash)) = &self.prev {
-                    if slot > prev_slot + 1 {
-                        self.report(prev_slot + 1, slot - 1, number, prev_hash)?;
+                if let Some((prev_slot, prev_hash)) = self.prev.clone() {
+                    if slot != prev_slot {
+                        // take() so that a retry of this block does not count the slot twice
+                        if let Some(done) = self.cur.take() {
+                            *self.counts.entry(done.1).or_default() += 1;
+                            self.pending.push_back(done);
+                        }
+                        self.report_short(false)?;
+                        if slot > prev_slot + 1 {
+                            self.report(prev_slot + 1, slot - 1, number, &prev_hash)?;
+                        }
+                        self.cur = Some((slot, 0, number, prev_hash));
                     }
                     self.stats.missed_slots += slot.saturating_sub(prev_slot + 1);
+                }
+                if let Some(cur) = &mut self.cur {
+                    cur.1 += 1;
                 }
                 self.stats.blocks += 1;
                 self.prev = Some((slot, hash.to_string()));
@@ -228,6 +256,7 @@ impl Chain {
             finalized,
             blocks = self.stats.blocks,
             missed_slots = self.stats.missed_slots,
+            short_slots = self.stats.short_slots,
             "status"
         );
     }
@@ -254,6 +283,36 @@ impl Chain {
             .chunks(32)
             .map(|key| ss58(key, self.prefix))
             .collect())
+    }
+
+    /// Report the pending slots that have fewer blocks than the most common count.
+    /// They are held back until MIN_SLOTS slots are known, unless `force` is set.
+    fn report_short(&mut self, force: bool) -> Result<()> {
+        if self.counts.values().sum::<u64>() < MIN_SLOTS && !force {
+            return Ok(());
+        }
+        // ties go to the larger count
+        let expected = self.counts.iter().max_by_key(|(_, seen)| **seen);
+        let Some((&expected, _)) = expected else {
+            return Ok(());
+        };
+        // A slot is removed only once it is printed, so a retry does not repeat lines.
+        while let Some((slot, count, first, parent)) = self.pending.front() {
+            if *count < expected {
+                // The author is checked against the state of the parent of its first block.
+                let authorities = self.authorities(parent)?;
+                println!(
+                    "{}  {}  SHORT slot {slot}  {count} of {expected} blocks  author {}  blocks #{first}..#{}",
+                    self.slot_time(*slot),
+                    self.name,
+                    authorities[*slot as usize % authorities.len()],
+                    first + count - 1
+                );
+                self.stats.short_slots += 1;
+            }
+            self.pending.pop_front();
+        }
+        Ok(())
     }
 
     /// Slots first..=last are empty; `number` is the block right after the gap and
@@ -322,6 +381,12 @@ fn main() {
             }
         }
         if args.once {
+            // too few slots to be sure of the expected count, report with what is known
+            for (config, chain) in &mut chains {
+                if let Some(Err(e)) = chain.as_mut().map(|c| c.report_short(true)) {
+                    warn!(chain = config.0, error = %e, "short slot report failed");
+                }
+            }
             break;
         }
         thread::sleep(Duration::from_secs_f64(args.poll));
