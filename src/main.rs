@@ -4,6 +4,9 @@
 //! consecutive finalized blocks means the slots in between were missed; the expected
 //! author of slot S is authorities[S % authorities.len()]. On chains with several blocks
 //! per slot, a slot with fewer blocks than usual is reported as short.
+//!
+//! Authors are reported by collator account, not by Aura session key: the key can be
+//! rotated and operators are known by their account.
 
 use blake2::{Blake2b512, Digest};
 use chrono::DateTime;
@@ -70,6 +73,8 @@ const CHAINS: &[(&str, &str, u8)] = &[
 
 /// twox128("Aura") + twox128("Authorities")
 const AUTHORITIES_KEY: &str = "0x57f8dc2f5ab09467896f47300f0424385e0621c4869aa60c02be9adcc98a0d1d";
+/// twox128("Session") + twox128("Validators"): the collator accounts, in the same order
+const VALIDATORS_KEY: &str = "0xcec5070d609dd3497f72bde07fc96ba088dcde934c658227ee1dfafcd6e16903";
 /// Max JSON-RPC batch size accepted by all endpoints
 const BATCH: u64 = 10;
 /// Longer gaps are reported as a single line
@@ -284,22 +289,43 @@ impl Chain {
             .unwrap_or_default()
     }
 
-    /// Addresses of the authority set in the state of block `at`.
+    /// Collator accounts of the authority set in the state of block `at`, in authority
+    /// order. Session::Validators[i] owns Aura::Authorities[i] when both are read at the
+    /// same block. Without usable accounts the Aura keys are returned, marked "aura key".
     fn authorities(&self, at: &str) -> Result<Vec<String>> {
-        let raw = rpc(
-            &self.agent,
-            self.url,
-            &[("state_getStorage", json!([AUTHORITIES_KEY, at]))],
-        )?;
-        let raw = hex_bytes(&raw[0])?;
-        if raw.len() < 32 {
+        let calls = [
+            ("state_getStorage", json!([AUTHORITIES_KEY, at])),
+            ("state_getStorage", json!([VALIDATORS_KEY, at])),
+        ];
+        // A missing value (null) fails the whole batch, so ask again for the keys alone.
+        let raw = rpc(&self.agent, self.url, &calls)
+            .or_else(|_| rpc(&self.agent, self.url, &calls[..1]))?;
+        let keys = hex_bytes(&raw[0])?;
+        if keys.len() < 32 {
             return Err("empty authority set".into());
         }
+        let accounts = raw.get(1).and_then(|v| hex_bytes(v).ok());
         // skips the SCALE length prefix
-        Ok(raw[raw.len() % 32..]
-            .chunks(32)
-            .map(|key| ss58(key, self.prefix))
-            .collect())
+        let addresses = |raw: &[u8]| -> Vec<String> {
+            raw[raw.len() % 32..]
+                .chunks(32)
+                .map(|key| ss58(key, self.prefix))
+                .collect()
+        };
+        match accounts {
+            // same byte length means same number of entries, both are 32 bytes each
+            Some(accounts) if accounts.len() == keys.len() => Ok(addresses(&accounts)),
+            _ => {
+                warn!(
+                    chain = self.name,
+                    at, "no usable Session::Validators, reporting aura keys"
+                );
+                Ok(addresses(&keys)
+                    .iter()
+                    .map(|key| format!("aura key {key}"))
+                    .collect())
+            }
+        }
     }
 
     /// Report the pending slots that have fewer blocks than the most common count.
