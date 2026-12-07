@@ -19,8 +19,8 @@ cargo run --release -- --chains bridge-hub-polkadot people-kusama
 | `--once`              | Exit after catching up instead of watching.                          |
 | `--poll <SECONDS>`    | Seconds between polls when watching. Default: 6.                     |
 
-Known chains: asset-hub, bridge-hub, collectives, coretime and people on Polkadot; asset-hub,
-bridge-hub, coretime, people and encointer on Kusama.
+Known chains: asset-hub, bridge-hub, collectives, coretime, people and bulletin on Polkadot;
+asset-hub, bridge-hub, coretime, people and encointer on Kusama.
 
 ## Output
 

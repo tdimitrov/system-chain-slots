@@ -63,6 +63,7 @@ const CHAINS: &[ChainConfig] = &[
         "https://polkadot-people-rpc.polkadot.io",
         0,
     ),
+    chain("bulletin-polkadot", "https://bulletin-rpc.polkadot.io", 0),
     chain(
         "asset-hub-kusama",
         "https://kusama-asset-hub-rpc.polkadot.io",
