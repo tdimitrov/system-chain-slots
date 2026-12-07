@@ -200,7 +200,7 @@ $('live-form').addEventListener('change', () => { seen = null; updateLive(); });
 let chains = [];        // [{name, coverage: [[first, last], ...]}]
 
 async function loadChains() {
-  chains = await get('/api/chains');
+  chains = (await get('/api/chains')).sort((a, b) => a.name.localeCompare(b.name));
   for (const id of ['live-chain', 'range-chain']) {
     if ($(id).options.length > 1) continue;
     for (const { name } of chains) $(id).add(new Option(name, name));
