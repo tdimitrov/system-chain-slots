@@ -1,8 +1,6 @@
 //! JSON-RPC access to a node, and decoding of the block headers it returns.
 
 use crate::Result;
-use blake2::{digest::consts::U32, Blake2b, Digest};
-use parity_scale_codec::{Compact, Encode};
 use serde_json::{json, Value};
 
 /// PreRuntime digest item, engine id "aura"
@@ -56,21 +54,4 @@ pub fn aura_slot(header: &Value) -> Result<u64> {
         }
     }
     Err(format!("no aura digest in block {}", header["number"]).into())
-}
-
-/// Block hash: blake2-256 of the SCALE encoded header. Needed because subscriptions
-/// deliver headers without their hash.
-pub fn header_hash(header: &Value) -> Result<String> {
-    let logs = header["digest"]["logs"]
-        .as_array()
-        .ok_or("header without digest logs")?;
-    let mut data = hex_bytes(&header["parentHash"])?;
-    data.extend(Compact(block_number(header)?).encode());
-    data.extend(hex_bytes(&header["stateRoot"])?);
-    data.extend(hex_bytes(&header["extrinsicsRoot"])?);
-    data.extend(Compact(logs.len() as u64).encode());
-    for log in logs {
-        data.extend(hex_bytes(log)?);
-    }
-    Ok(format!("0x{}", hex::encode(Blake2b::<U32>::digest(&data))))
 }

@@ -9,9 +9,7 @@ bs58 = "0.5"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
-parity-scale-codec = "3.7.5"
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "2", features = ["json"] }
