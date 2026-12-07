@@ -78,6 +78,8 @@ const MAX_GAP_LINES: u64 = 100;
 const STATUS_INTERVAL: Duration = Duration::from_secs(60);
 /// Completed slots needed before the usual number of blocks per slot is trusted
 const MIN_SLOTS: u64 = 10;
+/// How often each chain prints its per-author summary when watching
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Parser)]
 #[command(about = "Report missed Aura slots on Polkadot and Kusama system chains")]
@@ -125,9 +127,10 @@ struct Chain {
     pending: VecDeque<(u64, u64, u64, String)>,
     /// Number of completed slots by block count; the most common count is the expected one
     counts: BTreeMap<u64, u64>,
-    /// Totals since start, for the status line
+    /// Totals since start, for the status line and the summary
     stats: Stats,
     last_status: Option<Instant>,
+    last_summary: Instant,
 }
 
 #[derive(Default)]
@@ -135,6 +138,14 @@ struct Stats {
     blocks: u64,
     missed_slots: u64,
     short_slots: u64,
+    /// Slot of the first processed block
+    first_slot: Option<u64>,
+    /// (missed, short) slots by expected author, counted where their lines are printed
+    authors: BTreeMap<String, (u64, u64)>,
+    /// Size of the authority set last looked up
+    set_size: u64,
+    /// Missed slots in gaps too long to be attributed
+    unattributed: u64,
 }
 
 impl Chain {
@@ -162,6 +173,7 @@ impl Chain {
             counts: BTreeMap::new(),
             stats: Stats::default(),
             last_status: None,
+            last_summary: Instant::now(),
         };
         chain.next = chain.finalized_number()?.saturating_sub(back).max(1);
         info!(
@@ -232,12 +244,17 @@ impl Chain {
                     cur.1 += 1;
                 }
                 self.stats.blocks += 1;
+                self.stats.first_slot.get_or_insert(slot);
                 self.prev = Some((slot, hash.to_string()));
                 self.next = number + 1;
             }
             self.log_status(finalized);
         }
         self.log_status(finalized);
+        if self.last_summary.elapsed() >= SUMMARY_INTERVAL {
+            self.last_summary = Instant::now();
+            self.summary();
+        }
         Ok(())
     }
 
@@ -301,14 +318,16 @@ impl Chain {
             if *count < expected {
                 // The author is checked against the state of the parent of its first block.
                 let authorities = self.authorities(parent)?;
+                let author = &authorities[*slot as usize % authorities.len()];
                 println!(
-                    "{}  {}  SHORT slot {slot}  {count} of {expected} blocks  author {}  blocks #{first}..#{}",
+                    "{}  {}  SHORT slot {slot}  {count} of {expected} blocks  author {author}  blocks #{first}..#{}",
                     self.slot_time(*slot),
                     self.name,
-                    authorities[*slot as usize % authorities.len()],
                     first + count - 1
                 );
                 self.stats.short_slots += 1;
+                self.stats.authors.entry(author.clone()).or_default().1 += 1;
+                self.stats.set_size = authorities.len() as u64;
             }
             self.pending.pop_front();
         }
@@ -317,12 +336,13 @@ impl Chain {
 
     /// Slots first..=last are empty; `number` is the block right after the gap and
     /// `prev_hash` the hash of the block right before it.
-    fn report(&self, first: u64, last: u64, number: u64, prev_hash: &str) -> Result<()> {
+    fn report(&mut self, first: u64, last: u64, number: u64, prev_hash: &str) -> Result<()> {
         let name = self.name;
         let place = format!("between blocks #{} and #{number}", number - 1);
         if last - first >= MAX_GAP_LINES {
             let (time, count) = (self.slot_time(first), last - first + 1);
             println!("{time}  {name}  MISSED slots {first}..{last} ({count} slots)  {place}");
+            self.stats.unattributed += count;
             return Ok(());
         }
         // The authority set in force is the one in the state of the block before the gap.
@@ -333,8 +353,40 @@ impl Chain {
                 "{}  {name}  MISSED slot {slot}  expected author {author}  {place}",
                 self.slot_time(slot)
             );
+            self.stats.authors.entry(author.clone()).or_default().0 += 1;
         }
+        self.stats.set_size = authorities.len() as u64;
         Ok(())
+    }
+
+    /// Print the totals per author since start, worst first. The time is that of the
+    /// last processed slot.
+    fn summary(&self) {
+        let (Some(first), Some((last, _))) = (self.stats.first_slot, &self.prev) else {
+            return;
+        };
+        let (time, name, covered) = (self.slot_time(*last), self.name, last - first + 1);
+        let stats = &self.stats;
+        if stats.authors.is_empty() && stats.unattributed == 0 {
+            // a line rather than silence, which would look like a chain that was not reached
+            println!("{time}  {name}  SUMMARY  no missed or short slots in {covered} slots");
+            return;
+        }
+        // Approximate: assumes the set did not change and ignores where the range starts.
+        let expected = covered.div_ceil(stats.set_size.max(1));
+        let mut authors: Vec<_> = stats.authors.iter().collect();
+        authors.sort_by_key(|(_, counts)| std::cmp::Reverse(**counts));
+        for (author, (missed, short)) in authors {
+            println!(
+                "{time}  {name}  SUMMARY  author {author}  missed {missed} of ~{expected} slots  short {short}"
+            );
+        }
+        if stats.unattributed > 0 {
+            println!(
+                "{time}  {name}  SUMMARY  unattributed  missed {} slots in long gaps",
+                stats.unattributed
+            );
+        }
     }
 }
 
@@ -385,6 +437,9 @@ fn main() {
             for (config, chain) in &mut chains {
                 if let Some(Err(e)) = chain.as_mut().map(|c| c.report_short(true)) {
                     warn!(chain = config.0, error = %e, "short slot report failed");
+                }
+                if let Some(chain) = chain {
+                    chain.summary();
                 }
             }
             break;
