@@ -11,16 +11,19 @@
 use blake2::{Blake2b512, Digest};
 use chrono::DateTime;
 use clap::Parser;
+use db::{Db, Finding};
 use rpc::{aura_slot, block_number, hex_bytes, rpc, str_of};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
 use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
+mod db;
 mod rpc;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -97,6 +100,9 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_SLOTS: u64 = 10;
 /// How often each chain logs its per-author summary when watching
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
+/// Blocks scanned again when resuming from the database. The slots that were not complete
+/// when the tool stopped are in them, and short slots need a few slots to be recognized.
+const RESUME_OVERLAP: u64 = 200;
 
 #[derive(Parser)]
 #[command(about = "Report missed Aura slots on Polkadot and Kusama system chains")]
@@ -114,6 +120,9 @@ struct Args {
     /// Seconds between polls
     #[arg(long, default_value = "6", value_parser = seconds)]
     poll: Duration,
+    /// Store the findings in this SQLite file and resume from it on the next start
+    #[arg(long, value_name = "FILE")]
+    db: Option<PathBuf>,
 }
 
 /// Rejects what Duration cannot hold: negative and non-finite values.
@@ -154,6 +163,9 @@ struct Chain {
     stats: Stats,
     last_status: Option<Instant>,
     last_summary: Instant,
+    db: Option<Db>,
+    /// First block of the scanned range this run extends in the database
+    range_start: u64,
 }
 
 #[derive(Default)]
@@ -172,7 +184,16 @@ struct Stats {
 }
 
 impl Chain {
-    fn new(&ChainConfig { name, url, prefix }: &ChainConfig, back: u64) -> Result<Self> {
+    fn new(
+        &ChainConfig { name, url, prefix }: &ChainConfig,
+        back: u64,
+        db: Option<&Path>,
+    ) -> Result<Self> {
+        let db = db.map(Db::open).transpose()?;
+        let resume = match &db {
+            Some(db) => db.latest_range(name)?,
+            None => None,
+        };
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
             .build();
@@ -197,11 +218,21 @@ impl Chain {
             stats: Stats::default(),
             last_status: None,
             last_summary: Instant::now(),
+            db,
+            range_start: 0,
         };
-        chain.next = chain.finalized_number()?.saturating_sub(back).max(1);
+        (chain.range_start, chain.next) = match resume {
+            // carry on with the range scanned by the last run
+            Some((first, last)) => (first, (last + 1).saturating_sub(RESUME_OVERLAP).max(first)),
+            None => {
+                let start = chain.finalized_number()?.saturating_sub(back).max(1);
+                (start, start)
+            }
+        };
         info!(
             chain = name,
             start_block = chain.next,
+            resumed = resume.is_some(),
             slot_duration_ms,
             "watching chain"
         );
@@ -271,6 +302,10 @@ impl Chain {
                 self.prev = Some((slot, hash.to_string()));
                 self.next = number + 1;
             }
+            // after the findings of these blocks, so that a range marked as scanned has them
+            if let Some(db) = &self.db {
+                db.set_scanned(self.name, self.range_start, self.next - 1)?;
+            }
             self.log_status(finalized);
         }
         self.log_status(finalized);
@@ -299,6 +334,15 @@ impl Chain {
             short_slots = self.stats.short_slots,
             "status"
         );
+    }
+
+    /// Store a finding, if there is a database. Storing twice is harmless, so this is
+    /// done before logging: a failure is retried without repeating the log line.
+    fn store(&self, finding: Finding) -> Result<()> {
+        match &self.db {
+            Some(db) => db.add_finding(self.name, &finding),
+            None => Ok(()),
+        }
     }
 
     fn slot_time(&self, slot: u64) -> String {
@@ -363,6 +407,17 @@ impl Chain {
                 // The author is checked against the state of the parent of its first block.
                 let authorities = self.authorities(parent)?;
                 let author = &authorities[*slot as usize % authorities.len()];
+                self.store(Finding {
+                    kind: "short",
+                    slot: *slot,
+                    last_slot: *slot,
+                    time_ms: slot * self.slot_ms,
+                    author: Some(author),
+                    first_block: *first,
+                    last_block: first + count - 1,
+                    blocks: Some(*count),
+                    expected: Some(expected),
+                })?;
                 info!(
                     chain = self.name,
                     slot,
@@ -391,6 +446,17 @@ impl Chain {
         let (prev_block, next_block) = (number - 1, number);
         if last - first >= MAX_GAP_LINES {
             let (slot_time, count) = (self.slot_time(first), last - first + 1);
+            self.store(Finding {
+                kind: "gap",
+                slot: first,
+                last_slot: last,
+                time_ms: first * self.slot_ms,
+                author: None,
+                first_block: prev_block,
+                last_block: next_block,
+                blocks: None,
+                expected: None,
+            })?;
             warn!(
                 chain = name,
                 first_slot = first,
@@ -406,6 +472,20 @@ impl Chain {
         }
         // The authority set in force is the one in the state of the block before the gap.
         let authorities = self.authorities(prev_hash)?;
+        // all of them before the first line is logged, see store()
+        for slot in first..=last {
+            self.store(Finding {
+                kind: "missed",
+                slot,
+                last_slot: slot,
+                time_ms: slot * self.slot_ms,
+                author: Some(&authorities[slot as usize % authorities.len()]),
+                first_block: prev_block,
+                last_block: next_block,
+                blocks: None,
+                expected: None,
+            })?;
+        }
         for slot in first..=last {
             let author = &authorities[slot as usize % authorities.len()];
             warn!(
@@ -463,7 +543,7 @@ fn poll(config: &ChainConfig, args: &Args) -> (Option<Chain>, bool) {
     loop {
         let result = match &mut chain {
             Some(chain) => chain.catch_up(),
-            None => Chain::new(config, args.back).and_then(|mut new| {
+            None => Chain::new(config, args.back, args.db.as_deref()).and_then(|mut new| {
                 let result = new.catch_up();
                 chain = Some(new);
                 result
@@ -500,6 +580,11 @@ fn main() {
         .find(|name| !CHAINS.iter().any(|c| c.name == *name))
     {
         eprintln!("unknown chain '{unknown}', known chains: {}", known());
+        std::process::exit(2);
+    }
+    // Fail now rather than in every thread, and create the file before they all open it.
+    if let Some(Err(e)) = args.db.as_deref().map(Db::open) {
+        eprintln!("cannot open the database: {e}");
         std::process::exit(2);
     }
     let configs: Vec<_> = CHAINS
