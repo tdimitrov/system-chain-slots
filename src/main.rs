@@ -83,7 +83,7 @@ const MAX_GAP_LINES: u64 = 100;
 const STATUS_INTERVAL: Duration = Duration::from_secs(60);
 /// Completed slots needed before the usual number of blocks per slot is trusted
 const MIN_SLOTS: u64 = 10;
-/// How often each chain prints its per-author summary when watching
+/// How often each chain logs its per-author summary when watching
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Parser)]
@@ -145,7 +145,7 @@ struct Stats {
     short_slots: u64,
     /// Slot of the first processed block
     first_slot: Option<u64>,
-    /// (missed, short) slots by expected author, counted where their lines are printed
+    /// (missed, short) slots by expected author, counted where they are logged
     authors: BTreeMap<String, (u64, u64)>,
     /// Size of the authority set last looked up
     set_size: u64,
@@ -339,17 +339,22 @@ impl Chain {
         let Some((&expected, _)) = expected else {
             return Ok(());
         };
-        // A slot is removed only once it is printed, so a retry does not repeat lines.
+        // A slot is removed only once it is logged, so a retry does not repeat lines.
         while let Some((slot, count, first, parent)) = self.pending.front() {
             if *count < expected {
                 // The author is checked against the state of the parent of its first block.
                 let authorities = self.authorities(parent)?;
                 let author = &authorities[*slot as usize % authorities.len()];
-                println!(
-                    "{}  {}  SHORT slot {slot}  {count} of {expected} blocks  author {author}  blocks #{first}..#{}",
-                    self.slot_time(*slot),
-                    self.name,
-                    first + count - 1
+                info!(
+                    chain = self.name,
+                    slot,
+                    slot_time = self.slot_time(*slot),
+                    author,
+                    blocks = count,
+                    expected,
+                    first_block = first,
+                    last_block = first + count - 1,
+                    "short slot"
                 );
                 self.stats.short_slots += 1;
                 self.stats.authors.entry(author.clone()).or_default().1 += 1;
@@ -364,10 +369,20 @@ impl Chain {
     /// `prev_hash` the hash of the block right before it.
     fn report(&mut self, first: u64, last: u64, number: u64, prev_hash: &str) -> Result<()> {
         let name = self.name;
-        let place = format!("between blocks #{} and #{number}", number - 1);
+        // the gap is between these two blocks
+        let (prev_block, next_block) = (number - 1, number);
         if last - first >= MAX_GAP_LINES {
-            let (time, count) = (self.slot_time(first), last - first + 1);
-            println!("{time}  {name}  MISSED slots {first}..{last} ({count} slots)  {place}");
+            let (slot_time, count) = (self.slot_time(first), last - first + 1);
+            info!(
+                chain = name,
+                first_slot = first,
+                last_slot = last,
+                slots = count,
+                slot_time,
+                prev_block,
+                next_block,
+                "missed slots"
+            );
             self.stats.unattributed += count;
             return Ok(());
         }
@@ -375,9 +390,14 @@ impl Chain {
         let authorities = self.authorities(prev_hash)?;
         for slot in first..=last {
             let author = &authorities[slot as usize % authorities.len()];
-            println!(
-                "{}  {name}  MISSED slot {slot}  expected author {author}  {place}",
-                self.slot_time(slot)
+            info!(
+                chain = name,
+                slot,
+                slot_time = self.slot_time(slot),
+                author,
+                prev_block,
+                next_block,
+                "missed slot"
             );
             self.stats.authors.entry(author.clone()).or_default().0 += 1;
         }
@@ -385,32 +405,32 @@ impl Chain {
         Ok(())
     }
 
-    /// Print the totals per author since start, worst first. The time is that of the
+    /// Log the totals per author since start, worst first. The slot time is that of the
     /// last processed slot.
     fn summary(&self) {
         let (Some(first), Some((last, _))) = (self.stats.first_slot, &self.prev) else {
             return;
         };
-        let (time, name, covered) = (self.slot_time(*last), self.name, last - first + 1);
+        let (slot_time, chain, slots) = (self.slot_time(*last), self.name, last - first + 1);
         let stats = &self.stats;
         if stats.authors.is_empty() && stats.unattributed == 0 {
             // a line rather than silence, which would look like a chain that was not reached
-            println!("{time}  {name}  SUMMARY  no missed or short slots in {covered} slots");
+            info!(chain, slot_time, slots, missed = 0, short = 0, "summary");
             return;
         }
         // Approximate: assumes the set did not change and ignores where the range starts.
-        let expected = covered.div_ceil(stats.set_size.max(1));
+        let expected = slots.div_ceil(stats.set_size.max(1));
         let mut authors: Vec<_> = stats.authors.iter().collect();
         authors.sort_by_key(|(_, counts)| std::cmp::Reverse(**counts));
         for (author, (missed, short)) in authors {
-            println!(
-                "{time}  {name}  SUMMARY  author {author}  missed {missed} of ~{expected} slots  short {short}"
-            );
+            info!(chain, slot_time, author, missed, expected, short, "summary");
         }
         if stats.unattributed > 0 {
-            println!(
-                "{time}  {name}  SUMMARY  unattributed  missed {} slots in long gaps",
-                stats.unattributed
+            info!(
+                chain,
+                slot_time,
+                unattributed_missed = stats.unattributed,
+                "summary"
             );
         }
     }
@@ -418,7 +438,8 @@ impl Chain {
 
 fn main() {
     let args = Args::parse();
-    // Logs go to stderr so that stdout carries only the missed slot report.
+    // Everything the tool reports is logged to stderr, findings included, so that they
+    // are in one stream with the status lines and the failures, in time order.
     // Everything logs at info; RUST_LOG adds to that, e.g. RUST_LOG=missed_aura_slots=debug.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -467,8 +488,10 @@ fn main() {
                     warn!(chain = config.0, error = %e, "short slot report failed");
                     failed = true;
                 }
-                if let Some(chain) = chain {
-                    chain.summary();
+                match chain {
+                    Some(chain) => chain.summary(),
+                    // a line rather than silence, so that the summaries cover every chain
+                    None => warn!(chain = config.0, "chain not checked, never reached"),
                 }
             }
             break;
