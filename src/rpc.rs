@@ -18,6 +18,10 @@ pub fn rpc(agent: &ureq::Agent, url: &str, calls: &[(&str, Value)]) -> Result<Ve
     let Value::Array(mut replies) = reply else {
         return Err(reply["error"].to_string().into());
     };
+    // TODO: check that there are as many replies as calls and that the ids are 0..n.
+    // Fewer replies make catch_up process fewer blocks (harmless), but with an empty array
+    // its `while self.next <= finalized` loop never advances and spins without logging.
+    // Wrong or duplicate ids pair results with the wrong call.
     replies.sort_by_key(|r| r["id"].as_u64());
     replies
         .into_iter()
