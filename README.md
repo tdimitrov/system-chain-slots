@@ -19,6 +19,8 @@ cargo run --release -- --chains bridge-hub-polkadot people-kusama
 | `--once`              | Exit after catching up instead of watching.                          |
 | `--poll <SECONDS>`    | Seconds between polls when watching. Default: 6.                     |
 | `--db <FILE>`         | Store the findings in this SQLite file and resume from it.           |
+| `--backfill <CHAIN> <FROM> <TO>` | Scan blocks FROM to TO of one chain into the database, then exit. |
+| `--serve <ADDRESS>`   | Serve the dashboard on this address while watching. Needs `--db`.    |
 
 Known chains: asset-hub, bridge-hub, collectives, coretime, people and bulletin on Polkadot;
 asset-hub, bridge-hub, coretime, people and encointer on Kusama.
@@ -47,6 +49,36 @@ On the next start each chain carries on from where it stopped, so the slots miss
 was not running are found as well. `--back` is then used only for chains that are not in the file
 yet. The last 200 blocks are scanned again, so their findings are logged a second time; they are
 stored once.
+
+`--backfill` adds a block range that was never scanned, for example from before the first start:
+
+```
+cargo run --release -- --db slots.db --backfill people-kusama 11860000 11863000
+```
+
+It can run while the tool is watching with the same file. It scans 200 blocks more on each side, so
+that ranges backfilled next to each other leave nothing out at the seam. If it fails on the way,
+run it again; what is already stored is kept. It needs a node that still has the state of the old
+blocks.
+
+## Dashboard
+
+```
+cargo run --release -- --db slots.db --serve 127.0.0.1:8080
+```
+
+The page at that address has two views:
+
+- **Live**: the newest 200 findings, for all chains or one. New ones are added on top every 5
+  seconds for as long as the page is open.
+- **Block range**: the findings between two blocks of a chain, with the totals per expected author.
+  It says which part of the range was never scanned, where findings are unknown rather than absent.
+
+There is no login and no TLS. Keep it on 127.0.0.1 and reach it through an SSH tunnel or a reverse
+proxy, unless everybody may see it.
+
+The page reads `/api/findings` (parameters `chain`, `kind` = `missed` or `short`, `from`, `to`,
+`limit`) and `/api/chains`, which return JSON.
 
 ## Reading the results
 

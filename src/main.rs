@@ -25,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 
 mod db;
 mod rpc;
+mod web;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -100,8 +101,9 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_SLOTS: u64 = 10;
 /// How often each chain logs its per-author summary when watching
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
-/// Blocks scanned again when resuming from the database. The slots that were not complete
-/// when the tool stopped are in them, and short slots need a few slots to be recognized.
+/// Blocks scanned again when resuming from the database, and before and after a
+/// backfilled range. The slots that were cut off by the end of a scan are in them, and
+/// short slots need a few slots to be recognized.
 const RESUME_OVERLAP: u64 = 200;
 
 #[derive(Parser)]
@@ -123,6 +125,24 @@ struct Args {
     /// Store the findings in this SQLite file and resume from it on the next start
     #[arg(long, value_name = "FILE")]
     db: Option<PathBuf>,
+    /// Scan blocks FROM to TO of one chain into the database, then exit
+    #[arg(long, num_args = 3, value_names = ["CHAIN", "FROM", "TO"], requires = "db",
+        conflicts_with_all = ["chains", "back", "once"])]
+    backfill: Vec<String>,
+    /// Serve the dashboard on this address, for example 127.0.0.1:8080
+    #[arg(long, value_name = "ADDRESS", requires = "db", conflicts_with_all = ["once", "backfill"])]
+    serve: Option<String>,
+}
+
+impl Args {
+    /// The block range of --backfill, None if it is not valid.
+    fn range(&self) -> Option<(u64, u64)> {
+        let (from, to) = (
+            self.backfill.get(1)?.parse().ok()?,
+            self.backfill.get(2)?.parse().ok()?,
+        );
+        (1 <= from && from <= to).then_some((from, to))
+    }
 }
 
 /// Rejects what Duration cannot hold: negative and non-finite values.
@@ -166,6 +186,8 @@ struct Chain {
     db: Option<Db>,
     /// First block of the scanned range this run extends in the database
     range_start: u64,
+    /// Last block of the range to backfill, None when watching
+    end: Option<u64>,
 }
 
 #[derive(Default)]
@@ -188,11 +210,12 @@ impl Chain {
         &ChainConfig { name, url, prefix }: &ChainConfig,
         back: u64,
         db: Option<&Path>,
+        range: Option<(u64, u64)>,
     ) -> Result<Self> {
         let db = db.map(Db::open).transpose()?;
-        let resume = match &db {
-            Some(db) => db.latest_range(name)?,
-            None => None,
+        let resume = match (&db, range) {
+            (Some(db), None) => db.latest_range(name)?,
+            _ => None,
         };
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
@@ -220,11 +243,15 @@ impl Chain {
             last_summary: Instant::now(),
             db,
             range_start: 0,
+            end: range.map(|(_, to)| to),
         };
-        (chain.range_start, chain.next) = match resume {
+        (chain.range_start, chain.next) = match (range, resume) {
+            (Some((from, _)), _) => (from, from.saturating_sub(RESUME_OVERLAP).max(1)),
             // carry on with the range scanned by the last run
-            Some((first, last)) => (first, (last + 1).saturating_sub(RESUME_OVERLAP).max(first)),
-            None => {
+            (None, Some((first, last))) => {
+                (first, (last + 1).saturating_sub(RESUME_OVERLAP).max(first))
+            }
+            (None, None) => {
                 let start = chain.finalized_number()?.saturating_sub(back).max(1);
                 (start, start)
             }
@@ -256,6 +283,8 @@ impl Chain {
     /// Process all finalized blocks not seen yet.
     fn catch_up(&mut self) -> Result<()> {
         let finalized = self.finalized_number()?;
+        // a backfill stops there, or shortly after its range
+        let finalized = finalized.min(self.end.map_or(u64::MAX, |end| end + RESUME_OVERLAP));
         while self.next <= finalized {
             let numbers = self.next..(self.next + BATCH).min(finalized + 1);
             let calls: Vec<_> = numbers
@@ -303,8 +332,10 @@ impl Chain {
                 self.next = number + 1;
             }
             // after the findings of these blocks, so that a range marked as scanned has them
-            if let Some(db) = &self.db {
-                db.set_scanned(self.name, self.range_start, self.next - 1)?;
+            // The blocks scanned around a backfilled range are not part of it.
+            let scanned = (self.next - 1).min(self.end.unwrap_or(u64::MAX));
+            if let Some(db) = self.db.as_ref().filter(|_| scanned >= self.range_start) {
+                db.set_scanned(self.name, self.range_start, scanned)?;
             }
             self.log_status(finalized);
         }
@@ -534,8 +565,8 @@ impl Chain {
     }
 }
 
-/// Poll one chain: forever when watching, once with --once. Returns the chain, if it
-/// was reached, and whether a poll failed.
+/// Poll one chain: forever when watching, once with --once or --backfill. Returns the
+/// chain, if it was reached, and whether a poll failed.
 fn poll(config: &ChainConfig, args: &Args) -> (Option<Chain>, bool) {
     // The chain is created on first successful contact.
     let mut chain: Option<Chain> = None;
@@ -543,18 +574,20 @@ fn poll(config: &ChainConfig, args: &Args) -> (Option<Chain>, bool) {
     loop {
         let result = match &mut chain {
             Some(chain) => chain.catch_up(),
-            None => Chain::new(config, args.back, args.db.as_deref()).and_then(|mut new| {
-                let result = new.catch_up();
-                chain = Some(new);
-                result
-            }),
+            None => Chain::new(config, args.back, args.db.as_deref(), args.range()).and_then(
+                |mut new| {
+                    let result = new.catch_up();
+                    chain = Some(new);
+                    result
+                },
+            ),
         };
         if let Err(e) = result {
             // keep going, retry on the next poll
             warn!(chain = config.name, error = %e, "poll failed");
             failed = true;
         }
-        if args.once {
+        if args.once || !args.backfill.is_empty() {
             return (chain, failed);
         }
         thread::sleep(args.poll);
@@ -574,8 +607,16 @@ fn main() {
         )))
         .init();
     let known = || CHAINS.iter().map(|c| c.name).collect::<Vec<_>>().join(", ");
-    if let Some(unknown) = args
-        .chains
+    if !args.backfill.is_empty() && args.range().is_none() {
+        eprintln!("--backfill needs block numbers with 1 <= FROM <= TO");
+        std::process::exit(2);
+    }
+    // a backfill is for the one chain it names
+    let chains = match args.backfill.first() {
+        Some(chain) => std::slice::from_ref(chain),
+        None => &args.chains[..],
+    };
+    if let Some(unknown) = chains
         .iter()
         .find(|name| !CHAINS.iter().any(|c| c.name == *name))
     {
@@ -587,12 +628,26 @@ fn main() {
         eprintln!("cannot open the database: {e}");
         std::process::exit(2);
     }
+    let server = args.serve.as_deref().map(tiny_http::Server::http);
+    let server = server.transpose().unwrap_or_else(|e| {
+        eprintln!("cannot serve the dashboard: {e}");
+        std::process::exit(2);
+    });
     let configs: Vec<_> = CHAINS
         .iter()
-        .filter(|c| args.chains.is_empty() || args.chains.iter().any(|name| name == c.name))
+        .filter(|c| chains.is_empty() || chains.iter().any(|name| name == c.name))
         .collect();
     // One thread per chain, so that a slow endpoint does not delay the others.
     let results: Vec<_> = thread::scope(|s| {
+        if let (Some(server), Some(db)) = (&server, &args.db) {
+            s.spawn(move || {
+                // as with a panic: do not carry on without a part that was asked for
+                if let Err(e) = web::serve(server, db) {
+                    eprintln!("dashboard stopped: {e}");
+                    std::process::exit(1);
+                }
+            });
+        }
         let threads: Vec<_> = configs
             .iter()
             .map(|&config| s.spawn(|| poll(config, &args)))
@@ -601,7 +656,7 @@ fn main() {
         threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
 
-    // only --once gets here
+    // only --once and --backfill get here
     let mut failed = false;
     for (config, (mut chain, poll_failed)) in configs.iter().zip(results) {
         failed |= poll_failed;
@@ -609,6 +664,17 @@ fn main() {
         if let Some(Err(e)) = chain.as_mut().map(|c| c.report_short(true)) {
             warn!(chain = config.name, error = %e, "short slot report failed");
             failed = true;
+        }
+        if let (Some(chain), Some((_, to))) = (&chain, args.range()) {
+            if chain.next <= to {
+                // the chain is not that long yet, or the scan failed on the way
+                let scanned_up_to = chain.next - 1;
+                warn!(
+                    chain = config.name,
+                    scanned_up_to, to, "range not scanned to its end"
+                );
+                failed = true;
+            }
         }
         match chain {
             Some(chain) => chain.summary(),

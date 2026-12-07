@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Missed Aura slots</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #fff; --fg: #1c1e21; --muted: #666c75; --line: #e1e4e8; --panel: #f6f7f9;
+    --accent: #2563eb; --missed: #c2410c; --missed-bg: #ffedd5; --short: #1d4ed8;
+    --short-bg: #dbeafe; --warn-bg: #fef3c7; --warn-fg: #78350f; --new: #fef9c3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15171a; --fg: #e4e6ea; --muted: #9299a3; --line: #2c3036; --panel: #1d2024;
+      --accent: #7aa2ff; --missed: #fdba74; --missed-bg: #4a2410; --short: #93c5fd;
+      --short-bg: #172a54; --warn-bg: #42320b; --warn-fg: #fde68a; --new: #3a3610;
+    }
+  }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.45 system-ui, sans-serif; }
+  main { max-width: 1200px; margin: 0 auto; padding: 16px 20px 40px; }
+  h1 { font-size: 18px; margin: 0 24px 0 0; }
+  h2 { font-size: 14px; margin: 20px 0 6px; }
+  header { display: flex; align-items: center; border-bottom: 1px solid var(--line);
+           margin-bottom: 14px; }
+  nav a { display: inline-block; padding: 10px 12px; color: var(--muted);
+          text-decoration: none; border-bottom: 2px solid transparent; }
+  nav a.on { color: var(--fg); border-color: var(--accent); }
+  form { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; margin-bottom: 10px; }
+  label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+  select, input, button { font: inherit; color: inherit; background: var(--bg);
+                          border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; }
+  input[type=number] { width: 130px; }
+  button { background: var(--accent); border-color: var(--accent); color: #fff; cursor: pointer; }
+  @media (prefers-color-scheme: dark) { button { color: #10131a; } }
+  .note { color: var(--muted); font-size: 12px; margin: 0 0 10px; min-height: 18px; }
+  .warning { background: var(--warn-bg); color: var(--warn-fg); border-radius: 5px;
+             padding: 8px 12px; margin: 0 0 10px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted);
+       background: var(--panel); }
+  th, td { padding: 5px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.mono { font-family: ui-monospace, monospace; font-size: 12px; }
+  td.empty { color: var(--muted); text-align: center; padding: 24px; }
+  .kind { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 12px; }
+  .kind.missed, .kind.gap { color: var(--missed); background: var(--missed-bg); }
+  .kind.short { color: var(--short); background: var(--short-bg); }
+  tr.new td { animation: new 6s ease-out; }
+  @keyframes new { from { background: var(--new); } to { background: transparent; } }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Missed Aura slots</h1>
+    <nav>
+      <a href="#live" id="tab-live">Live</a>
+      <a href="#range" id="tab-range">Block range</a>
+    </nav>
+  </header>
+
+  <section id="live">
+    <form id="live-form">
+      <label>Chain <select id="live-chain"><option value="">All chains</option></select></label>
+      <label>Kind
+        <select id="live-kind">
+          <option value="">Missed and short</option>
+          <option value="missed">Missed only</option>
+          <option value="short">Short only</option>
+        </select>
+      </label>
+    </form>
+    <p class="note" id="live-note"></p>
+    <div class="scroll"><table><thead></thead><tbody id="live-rows"></tbody></table></div>
+  </section>
+
+  <section id="range" hidden>
+    <form id="range-form">
+      <label>Chain <select id="range-chain"></select></label>
+      <label>From block <input id="range-from" type="number" min="1" required></label>
+      <label>To block <input id="range-to" type="number" min="1" required></label>
+      <label>Kind
+        <select id="range-kind">
+          <option value="">Missed and short</option>
+          <option value="missed">Missed only</option>
+          <option value="short">Short only</option>
+        </select>
+      </label>
+      <button>Show</button>
+    </form>
+    <p class="note" id="range-note"></p>
+    <div id="range-result" hidden>
+      <p class="warning" id="range-warning" hidden></p>
+      <h2>By expected author</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Author</th><th class="num">Missed</th><th class="num">Short</th></tr></thead>
+        <tbody id="range-summary"></tbody>
+      </table></div>
+      <h2>Findings</h2>
+      <p class="note" id="range-count"></p>
+      <div class="scroll"><table><thead></thead><tbody id="range-rows"></tbody></table></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const POLL_MS = 5000;
+const COLUMNS = ['Slot time (UTC)', 'Chain', 'Kind', 'Slot', 'Expected author', 'Blocks'];
+
+async function get(path) {
+  const reply = await fetch(path);
+  if (!reply.ok) throw new Error(await reply.text());
+  return reply.json();
+}
+
+// All text goes in through textContent, nothing from the server is parsed as HTML.
+function cell(row, text, className) {
+  const td = row.insertCell();
+  td.textContent = text;
+  if (className) td.className = className;
+  return td;
+}
+
+function empty(tbody, columns, text) {
+  tbody.replaceChildren();
+  const td = cell(tbody.insertRow(), text, 'empty');
+  td.colSpan = columns;
+}
+
+const time = ms => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+const ranges = list => list.map(([first, last]) => `${first}–${last}`).join(', ');
+
+function findingRow(tbody, f) {
+  const row = tbody.insertRow();
+  cell(row, time(f.time_ms), 'num');
+  cell(row, f.chain);
+  const kind = document.createElement('span');
+  kind.className = `kind ${f.kind}`;
+  kind.textContent = f.kind === 'gap' ? `${f.last_slot - f.slot + 1} missed` : f.kind;
+  row.insertCell().append(kind);
+  cell(row, f.kind === 'gap' ? `${f.slot}–${f.last_slot}` : f.slot, 'num');
+  cell(row, f.author ?? 'not attributed, the gap is too long', 'mono');
+  cell(row, f.kind === 'short'
+    ? `${f.first_block}–${f.last_block}: ${f.blocks} of ${f.expected} blocks`
+    : `no block, between ${f.first_block} and ${f.last_block}`);
+  return row;
+}
+
+function findingsQuery(prefix) {
+  const query = new URLSearchParams();
+  for (const name of ['chain', 'kind', 'from', 'to']) {
+    const value = $(`${prefix}-${name}`)?.value;
+    if (value) query.set(name, value);
+  }
+  return query;
+}
+
+// ---- live ----
+
+let seen = null;        // ids in the table, null before it is filled and after a filter change
+let liveTimer = null;
+
+async function updateLive() {
+  clearTimeout(liveTimer);
+  const tbody = $('live-rows');
+  try {
+    const { findings } = await get(`/api/findings?${findingsQuery('live')}`);
+    // The table is filled once and then only grows: findings not in it yet go on top.
+    const first = !seen;
+    if (first) seen = new Set();
+    const fresh = findings.filter(f => !seen.has(f.id)).reverse();
+    // drops the old rows after a filter change, and the "no findings" row
+    if (first || seen.size === 0) tbody.replaceChildren();
+    for (const f of fresh) {
+      const row = findingRow(tbody, f);
+      tbody.prepend(row);
+      if (!first) row.className = 'new';
+      seen.add(f.id);
+    }
+    if (seen.size === 0) empty(tbody, COLUMNS.length, 'No findings stored yet.');
+    $('live-note').textContent =
+      `${seen.size} findings, newest on top. Updated ${time(Date.now()).slice(11)} UTC, ` +
+      `every ${POLL_MS / 1000} s. A slot shows up once the block after it is finalized.`;
+  } catch (e) {
+    $('live-note').textContent = `Update failed, trying again: ${e.message}`;
+  }
+  liveTimer = setTimeout(updateLive, POLL_MS);
+}
+
+$('live-form').addEventListener('change', () => { seen = null; updateLive(); });
+
+// ---- block range ----
+
+let chains = [];        // [{name, coverage: [[first, last], ...]}]
+
+async function loadChains() {
+  chains = await get('/api/chains');
+  for (const id of ['live-chain', 'range-chain']) {
+    if ($(id).options.length > 1) continue;
+    for (const { name } of chains) $(id).add(new Option(name, name));
+  }
+  showCoverage();
+}
+
+const coverage = () => chains.find(c => c.name === $('range-chain').value)?.coverage ?? [];
+
+function showCoverage() {
+  const scanned = coverage();
+  $('range-note').textContent = scanned.length
+    ? `Scanned blocks of this chain: ${ranges(scanned)}.`
+    : 'No blocks of this chain were scanned yet.';
+  // start with the last 1000 scanned blocks
+  if (scanned.length && !$('range-from').value && !$('range-to').value) {
+    const [first, last] = scanned[scanned.length - 1];
+    $('range-from').value = Math.max(first, last - 999);
+    $('range-to').value = last;
+  }
+}
+
+// The parts of from..=to that are in no scanned range.
+function notScanned(from, to) {
+  const missing = [];
+  let next = from;
+  for (const [first, last] of coverage()) {
+    if (last < next) continue;
+    if (first > to) break;
+    if (first > next) missing.push([next, first - 1]);
+    next = last + 1;
+  }
+  if (next <= to) missing.push([next, to]);
+  return missing;
+}
+
+async function showRange(event) {
+  event.preventDefault();
+  const [from, to] = [Number($('range-from').value), Number($('range-to').value)];
+  try {
+    await loadChains();
+    const { findings, summary, limit } = await get(`/api/findings?${findingsQuery('range')}&limit=1000`);
+
+    const missing = notScanned(from, to);
+    $('range-warning').hidden = missing.length === 0;
+    $('range-warning').textContent =
+      `Not scanned: blocks ${ranges(missing)}. Findings there are unknown, not absent. ` +
+      'Add them with --backfill.';
+
+    const authors = $('range-summary');
+    authors.replaceChildren();
+    for (const a of summary.authors) {
+      const row = authors.insertRow();
+      cell(row, a.author, 'mono');
+      cell(row, a.missed, 'num');
+      cell(row, a.short, 'num');
+    }
+    if (summary.unattributed) {
+      const row = authors.insertRow();
+      cell(row, 'not attributed, in gaps that are too long');
+      cell(row, summary.unattributed, 'num');
+      cell(row, 0, 'num');
+    }
+    if (!authors.rows.length) empty(authors, 3, 'No missed or short slots in this range.');
+
+    const tbody = $('range-rows');
+    tbody.replaceChildren();
+    for (const f of findings) findingRow(tbody, f);
+    if (!findings.length) empty(tbody, COLUMNS.length, 'No missed or short slots in this range.');
+    $('range-count').textContent = findings.length < limit
+      ? `${findings.length} findings, newest first.`
+      : `The newest ${limit} findings; there are more. The table above counts all of them.`;
+    $('range-result').hidden = false;
+  } catch (e) {
+    $('range-result').hidden = true;
+    $('range-note').textContent = `Request failed: ${e.message}`;
+  }
+}
+
+$('range-form').addEventListener('submit', showRange);
+$('range-chain').addEventListener('change', () => {
+  $('range-from').value = $('range-to').value = '';
+  $('range-result').hidden = true;
+  loadChains().catch(e => { $('range-note').textContent = `Request failed: ${e.message}`; });
+});
+
+// ---- tabs ----
+
+function showTab() {
+  const range = location.hash === '#range';
+  $('live').hidden = range;
+  $('range').hidden = !range;
+  $('tab-live').className = range ? '' : 'on';
+  $('tab-range').className = range ? 'on' : '';
+}
+
+for (const thead of document.querySelectorAll('thead:empty')) {
+  const row = thead.insertRow();
+  for (const name of COLUMNS) row.append(Object.assign(document.createElement('th'), { textContent: name }));
+}
+addEventListener('hashchange', showTab);
+showTab();
+loadChains().catch(e => { $('range-note').textContent = `Request failed: ${e.message}`; });
+updateLive();
+</script>
+</body>
+</html>

@@ -1,7 +1,8 @@
 //! SQLite storage: the findings, and the block ranges that were scanned for them.
 
 use crate::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value as Sql, Connection, OptionalExtension};
+use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 const SCHEMA: &str = "
@@ -29,6 +30,8 @@ CREATE TABLE IF NOT EXISTS findings (
     UNIQUE (chain, kind, slot)
 );
 CREATE INDEX IF NOT EXISTS findings_blocks ON findings (chain, first_block);
+CREATE INDEX IF NOT EXISTS findings_time ON findings (time_ms);
+CREATE INDEX IF NOT EXISTS findings_chain_time ON findings (chain, time_ms);
 -- Block ranges that were scanned. A range without findings had none.
 CREATE TABLE IF NOT EXISTS coverage (
     chain       TEXT NOT NULL,
@@ -48,6 +51,44 @@ pub struct Finding<'a> {
     pub last_block: u64,
     pub blocks: Option<u64>,
     pub expected: Option<u64>,
+}
+
+/// Which findings to read; a field that is None does not restrict them.
+#[derive(Default)]
+pub struct Filter<'a> {
+    pub chain: Option<&'a str>,
+    /// Short slots only, or missed slots and gaps only
+    pub short: Option<bool>,
+    /// The blocks of the finding are all in from..=to, as if only that range was scanned
+    pub from: Option<u64>,
+    pub to: Option<u64>,
+}
+
+impl Filter<'_> {
+    /// The condition for a WHERE and the values of its parameters.
+    fn sql(&self) -> (String, Vec<Sql>) {
+        let mut conditions = vec!["1".to_string()];
+        let mut values = Vec::new();
+        let mut add = |condition: &str, value: Sql| {
+            values.push(value);
+            conditions.push(format!("{condition} ?{}", values.len()));
+        };
+        if let Some(chain) = self.chain {
+            add("chain =", Sql::Text(chain.to_string()));
+        }
+        if let Some(from) = self.from {
+            add("first_block >=", Sql::Integer(from as i64));
+        }
+        if let Some(to) = self.to {
+            add("last_block <=", Sql::Integer(to as i64));
+        }
+        match self.short {
+            Some(true) => conditions.push("kind = 'short'".to_string()),
+            Some(false) => conditions.push("kind != 'short'".to_string()),
+            None => {}
+        }
+        (conditions.join(" AND "), values)
+    }
 }
 
 pub struct Db(Connection);
@@ -106,5 +147,79 @@ impl Db {
             params![chain, first, last],
         )?;
         Ok(())
+    }
+
+    /// The newest findings that pass the filter, at most `limit`, as JSON objects with
+    /// the columns of the table.
+    pub fn findings(&self, filter: &Filter, limit: u64) -> Result<Vec<Value>> {
+        let (conditions, values) = filter.sql();
+        let mut query = self.0.prepare(&format!(
+            "SELECT id, chain, kind, slot, last_slot, time_ms, author, first_block, last_block,
+                 blocks, expected
+             FROM findings WHERE {conditions} ORDER BY time_ms DESC, id DESC LIMIT {limit}"
+        ))?;
+        let rows = query.query_map(params_from_iter(values), |row| {
+            Ok(json!({
+                "id": row.get::<_, u64>(0)?,
+                "chain": row.get::<_, String>(1)?,
+                "kind": row.get::<_, String>(2)?,
+                "slot": row.get::<_, u64>(3)?,
+                "last_slot": row.get::<_, u64>(4)?,
+                "time_ms": row.get::<_, u64>(5)?,
+                "author": row.get::<_, Option<String>>(6)?,
+                "first_block": row.get::<_, u64>(7)?,
+                "last_block": row.get::<_, u64>(8)?,
+                "blocks": row.get::<_, Option<u64>>(9)?,
+                "expected": row.get::<_, Option<u64>>(10)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Missed and short slots per author for the findings that pass the filter, worst
+    /// first, and the number of missed slots in gaps, which have no author.
+    pub fn summary(&self, filter: &Filter) -> Result<Value> {
+        let (conditions, values) = filter.sql();
+        let mut query = self.0.prepare(&format!(
+            "SELECT author, sum(kind = 'missed'), sum(kind = 'short')
+             FROM findings WHERE {conditions} AND kind != 'gap'
+             GROUP BY author ORDER BY 2 DESC, 3 DESC"
+        ))?;
+        let authors = query
+            .query_map(params_from_iter(values.clone()), |row| {
+                Ok(json!({
+                    "author": row.get::<_, Option<String>>(0)?,
+                    "missed": row.get::<_, u64>(1)?,
+                    "short": row.get::<_, u64>(2)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let unattributed: u64 = self.0.query_row(
+            &format!(
+                "SELECT coalesce(sum(last_slot - slot + 1), 0)
+                 FROM findings WHERE {conditions} AND kind = 'gap'"
+            ),
+            params_from_iter(values),
+            |row| row.get(0),
+        )?;
+        Ok(json!({"authors": authors, "unattributed": unattributed}))
+    }
+
+    /// The scanned block ranges of `chain` in block order, with the ranges that overlap
+    /// or touch joined into one.
+    pub fn coverage(&self, chain: &str) -> Result<Vec<(u64, u64)>> {
+        let mut query = self.0.prepare(
+            "SELECT first_block, last_block FROM coverage WHERE chain = ?1 ORDER BY first_block",
+        )?;
+        let rows = query.query_map([chain], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for row in rows {
+            let (first, last) = row?;
+            match ranges.last_mut() {
+                Some(range) if first <= range.1 + 1 => range.1 = range.1.max(last),
+                _ => ranges.push((first, last)),
+            }
+        }
+        Ok(ranges)
     }
 }
