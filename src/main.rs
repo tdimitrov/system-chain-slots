@@ -96,7 +96,7 @@ struct Args {
     /// the chain's block time)
     #[arg(long, default_value_t = 0)]
     back: u64,
-    /// Exit after catching up instead of watching
+    /// Exit after catching up instead of watching.
     #[arg(long)]
     once: bool,
     /// Seconds between polls
@@ -443,6 +443,7 @@ fn main() {
         .map(|c| (c, None))
         .collect();
 
+    let mut failed = false;
     loop {
         for (config, chain) in &mut chains {
             let result = match chain {
@@ -456,6 +457,7 @@ fn main() {
             if let Err(e) = result {
                 // keep going, retry on the next poll
                 warn!(chain = config.0, error = %e, "poll failed");
+                failed = true;
             }
         }
         if args.once {
@@ -463,6 +465,7 @@ fn main() {
             for (config, chain) in &mut chains {
                 if let Some(Err(e)) = chain.as_mut().map(|c| c.report_short(true)) {
                     warn!(chain = config.0, error = %e, "short slot report failed");
+                    failed = true;
                 }
                 if let Some(chain) = chain {
                     chain.summary();
@@ -471,5 +474,9 @@ fn main() {
             break;
         }
         thread::sleep(Duration::from_secs_f64(args.poll));
+    }
+    // only --once gets here
+    if failed {
+        std::process::exit(1);
     }
 }
