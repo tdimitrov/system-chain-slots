@@ -390,7 +390,7 @@ impl Chain {
         let (prev_block, next_block) = (number - 1, number);
         if last - first >= MAX_GAP_LINES {
             let (slot_time, count) = (self.slot_time(first), last - first + 1);
-            info!(
+            warn!(
                 chain = name,
                 first_slot = first,
                 last_slot = last,
@@ -407,7 +407,7 @@ impl Chain {
         let authorities = self.authorities(prev_hash)?;
         for slot in first..=last {
             let author = &authorities[slot as usize % authorities.len()];
-            info!(
+            warn!(
                 chain = name,
                 slot,
                 slot_time = self.slot_time(slot),

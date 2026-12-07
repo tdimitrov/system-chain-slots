@@ -27,7 +27,7 @@ bridge-hub, coretime, people and encointer on Kusama.
 Examples, with the leading timestamp and the `missed_aura_slots:` target left out:
 
 ```
-INFO missed slot chain="bridge-hub-polkadot" slot=149719537 slot_time="2026-12-07 09:07:24" author="15MV2n..." prev_block=9111620 next_block=9111621
+WARN missed slot chain="bridge-hub-polkadot" slot=149719537 slot_time="2026-12-07 09:07:24" author="15MV2n..." prev_block=9111620 next_block=9111621
 INFO short slot chain="people-kusama" slot=74859871 slot_time="2026-12-07 09:48:24" author="HNrgbu..." blocks=3 expected=4 first_block=11865220 last_block=11865222
 INFO summary chain="encointer-kusama" slot_time="2026-12-07 10:28:30" author="G6z6Fm..." missed=20 expected=69 short=0
 WARN poll failed chain="people-kusama" error=...
