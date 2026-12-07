@@ -25,50 +25,61 @@ mod rpc;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// (name, RPC endpoint, SS58 address prefix)
-const CHAINS: &[(&str, &str, u8)] = &[
-    (
+struct ChainConfig {
+    name: &'static str,
+    /// RPC endpoint
+    url: &'static str,
+    /// SS58 address prefix
+    prefix: u8,
+}
+
+const fn chain(name: &'static str, url: &'static str, prefix: u8) -> ChainConfig {
+    ChainConfig { name, url, prefix }
+}
+
+const CHAINS: &[ChainConfig] = &[
+    chain(
         "asset-hub-polkadot",
         "https://polkadot-asset-hub-rpc.polkadot.io",
         0,
     ),
-    (
+    chain(
         "bridge-hub-polkadot",
         "https://polkadot-bridge-hub-rpc.polkadot.io",
         0,
     ),
-    (
+    chain(
         "collectives-polkadot",
         "https://polkadot-collectives-rpc.polkadot.io",
         0,
     ),
-    (
+    chain(
         "coretime-polkadot",
         "https://polkadot-coretime-rpc.polkadot.io",
         0,
     ),
-    (
+    chain(
         "people-polkadot",
         "https://polkadot-people-rpc.polkadot.io",
         0,
     ),
-    (
+    chain(
         "asset-hub-kusama",
         "https://kusama-asset-hub-rpc.polkadot.io",
         2,
     ),
-    (
+    chain(
         "bridge-hub-kusama",
         "https://kusama-bridge-hub-rpc.polkadot.io",
         2,
     ),
-    (
+    chain(
         "coretime-kusama",
         "https://kusama-coretime-rpc.polkadot.io",
         2,
     ),
-    ("people-kusama", "https://kusama-people-rpc.polkadot.io", 2),
-    ("encointer-kusama", "https://kusama.api.encointer.org", 2),
+    chain("people-kusama", "https://kusama-people-rpc.polkadot.io", 2),
+    chain("encointer-kusama", "https://kusama.api.encointer.org", 2),
 ];
 
 /// twox128("Aura") + twox128("Authorities")
@@ -100,8 +111,14 @@ struct Args {
     #[arg(long)]
     once: bool,
     /// Seconds between polls
-    #[arg(long, default_value_t = 6.0)]
-    poll: f64,
+    #[arg(long, default_value = "6", value_parser = seconds)]
+    poll: Duration,
+}
+
+/// Rejects what Duration cannot hold: negative and non-finite values.
+fn seconds(arg: &str) -> std::result::Result<Duration, String> {
+    let seconds: f64 = arg.parse().map_err(|e| format!("{e}"))?;
+    Duration::try_from_secs_f64(seconds).map_err(|e| e.to_string())
 }
 
 fn ss58(pubkey: &[u8], prefix: u8) -> String {
@@ -154,7 +171,7 @@ struct Stats {
 }
 
 impl Chain {
-    fn new(&(name, url, prefix): &(&'static str, &'static str, u8), back: u64) -> Result<Self> {
+    fn new(&ChainConfig { name, url, prefix }: &ChainConfig, back: u64) -> Result<Self> {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
             .build();
@@ -438,7 +455,7 @@ impl Chain {
 
 /// Poll one chain: forever when watching, once with --once. Returns the chain, if it
 /// was reached, and whether a poll failed.
-fn poll(config: &(&'static str, &'static str, u8), args: &Args) -> (Option<Chain>, bool) {
+fn poll(config: &ChainConfig, args: &Args) -> (Option<Chain>, bool) {
     // The chain is created on first successful contact.
     let mut chain: Option<Chain> = None;
     let mut failed = false;
@@ -453,13 +470,13 @@ fn poll(config: &(&'static str, &'static str, u8), args: &Args) -> (Option<Chain
         };
         if let Err(e) = result {
             // keep going, retry on the next poll
-            warn!(chain = config.0, error = %e, "poll failed");
+            warn!(chain = config.name, error = %e, "poll failed");
             failed = true;
         }
         if args.once {
             return (chain, failed);
         }
-        thread::sleep(Duration::from_secs_f64(args.poll));
+        thread::sleep(args.poll);
     }
 }
 
@@ -475,18 +492,18 @@ fn main() {
             std::env::var("RUST_LOG").unwrap_or_default()
         )))
         .init();
-    let known = || CHAINS.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
+    let known = || CHAINS.iter().map(|c| c.name).collect::<Vec<_>>().join(", ");
     if let Some(unknown) = args
         .chains
         .iter()
-        .find(|name| !CHAINS.iter().any(|c| c.0 == *name))
+        .find(|name| !CHAINS.iter().any(|c| c.name == *name))
     {
         eprintln!("unknown chain '{unknown}', known chains: {}", known());
         std::process::exit(2);
     }
     let configs: Vec<_> = CHAINS
         .iter()
-        .filter(|c| args.chains.is_empty() || args.chains.iter().any(|name| name == c.0))
+        .filter(|c| args.chains.is_empty() || args.chains.iter().any(|name| name == c.name))
         .collect();
     // One thread per chain, so that a slow endpoint does not delay the others.
     let results: Vec<_> = thread::scope(|s| {
@@ -504,13 +521,13 @@ fn main() {
         failed |= poll_failed;
         // too few slots to be sure of the expected count, report with what is known
         if let Some(Err(e)) = chain.as_mut().map(|c| c.report_short(true)) {
-            warn!(chain = config.0, error = %e, "short slot report failed");
+            warn!(chain = config.name, error = %e, "short slot report failed");
             failed = true;
         }
         match chain {
             Some(chain) => chain.summary(),
             // a line rather than silence, so that the summaries cover every chain
-            None => warn!(chain = config.0, "chain not checked, never reached"),
+            None => warn!(chain = config.name, "chain not checked, never reached"),
         }
     }
     if failed {
