@@ -436,6 +436,33 @@ impl Chain {
     }
 }
 
+/// Poll one chain: forever when watching, once with --once. Returns the chain, if it
+/// was reached, and whether a poll failed.
+fn poll(config: &(&'static str, &'static str, u8), args: &Args) -> (Option<Chain>, bool) {
+    // The chain is created on first successful contact.
+    let mut chain: Option<Chain> = None;
+    let mut failed = false;
+    loop {
+        let result = match &mut chain {
+            Some(chain) => chain.catch_up(),
+            None => Chain::new(config, args.back).and_then(|mut new| {
+                let result = new.catch_up();
+                chain = Some(new);
+                result
+            }),
+        };
+        if let Err(e) = result {
+            // keep going, retry on the next poll
+            warn!(chain = config.0, error = %e, "poll failed");
+            failed = true;
+        }
+        if args.once {
+            return (chain, failed);
+        }
+        thread::sleep(Duration::from_secs_f64(args.poll));
+    }
+}
+
 fn main() {
     let args = Args::parse();
     // Everything the tool reports is logged to stderr, findings included, so that they
@@ -457,48 +484,35 @@ fn main() {
         eprintln!("unknown chain '{unknown}', known chains: {}", known());
         std::process::exit(2);
     }
-    // Chains are created on first successful contact.
-    let mut chains: Vec<(&(&str, &str, u8), Option<Chain>)> = CHAINS
+    let configs: Vec<_> = CHAINS
         .iter()
         .filter(|c| args.chains.is_empty() || args.chains.iter().any(|name| name == c.0))
-        .map(|c| (c, None))
         .collect();
+    // One thread per chain, so that a slow endpoint does not delay the others.
+    let results: Vec<_> = thread::scope(|s| {
+        let threads: Vec<_> = configs
+            .iter()
+            .map(|&config| s.spawn(|| poll(config, &args)))
+            .collect();
+        // a panic aborts the process (see Cargo.toml), so join cannot fail
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
 
-    let mut failed = false;
-    loop {
-        for (config, chain) in &mut chains {
-            let result = match chain {
-                Some(chain) => chain.catch_up(),
-                None => Chain::new(config, args.back).and_then(|mut new| {
-                    let result = new.catch_up();
-                    *chain = Some(new);
-                    result
-                }),
-            };
-            if let Err(e) = result {
-                // keep going, retry on the next poll
-                warn!(chain = config.0, error = %e, "poll failed");
-                failed = true;
-            }
-        }
-        if args.once {
-            // too few slots to be sure of the expected count, report with what is known
-            for (config, chain) in &mut chains {
-                if let Some(Err(e)) = chain.as_mut().map(|c| c.report_short(true)) {
-                    warn!(chain = config.0, error = %e, "short slot report failed");
-                    failed = true;
-                }
-                match chain {
-                    Some(chain) => chain.summary(),
-                    // a line rather than silence, so that the summaries cover every chain
-                    None => warn!(chain = config.0, "chain not checked, never reached"),
-                }
-            }
-            break;
-        }
-        thread::sleep(Duration::from_secs_f64(args.poll));
-    }
     // only --once gets here
+    let mut failed = false;
+    for (config, (mut chain, poll_failed)) in configs.iter().zip(results) {
+        failed |= poll_failed;
+        // too few slots to be sure of the expected count, report with what is known
+        if let Some(Err(e)) = chain.as_mut().map(|c| c.report_short(true)) {
+            warn!(chain = config.0, error = %e, "short slot report failed");
+            failed = true;
+        }
+        match chain {
+            Some(chain) => chain.summary(),
+            // a line rather than silence, so that the summaries cover every chain
+            None => warn!(chain = config.0, "chain not checked, never reached"),
+        }
+    }
     if failed {
         std::process::exit(1);
     }

@@ -13,3 +13,11 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "2", features = ["json"] }
+
+# A panic in one chain's thread must end the whole process, otherwise that chain would
+# silently stop being watched while the others carry on.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
