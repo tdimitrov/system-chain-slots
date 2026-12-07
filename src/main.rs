@@ -3,14 +3,26 @@
 //! Follows the finalized chain of each parachain. A gap in the slot numbers of two
 //! consecutive finalized blocks means the slots in between were missed; the expected
 //! author of slot S is authorities[S % authorities.len()].
+//!
+//! While watching, a subscription per chain also records every block the node imports.
+//! A recorded block that does not end up finalized is an orphan: it is reported as a
+//! FORK, and a missed slot is annotated with whether a block for it was seen.
 
 use blake2::{Blake2b512, Digest};
 use chrono::DateTime;
 use clap::Parser;
-use serde_json::{json, Value};
-use std::{thread, time::Duration};
+use forks::{ForkTracker, Head, MissedSlot, Seen};
+use rpc::{aura_slot, block_number, header_hash, hex_bytes, rpc, str_of};
+use serde_json::json;
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
+
+mod forks;
+mod rpc;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -62,12 +74,12 @@ const CHAINS: &[(&str, &str, u8)] = &[
 
 /// twox128("Aura") + twox128("Authorities")
 const AUTHORITIES_KEY: &str = "0x57f8dc2f5ab09467896f47300f0424385e0621c4869aa60c02be9adcc98a0d1d";
-/// PreRuntime digest item, engine id "aura"
-const AURA_PRE_DIGEST: &str = "0x0661757261";
 /// Max JSON-RPC batch size accepted by all endpoints
 const BATCH: u64 = 10;
 /// Longer gaps are reported as a single line
 const MAX_GAP_LINES: u64 = 100;
+/// How often each chain logs a status line
+const STATUS_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(about = "Report missed Aura slots on Polkadot and Kusama system chains")]
@@ -84,56 +96,10 @@ struct Args {
     /// Seconds between polls
     #[arg(long, default_value_t = 6.0)]
     poll: f64,
-}
-
-/// Send a batch of (method, params) calls, return the results in the same order.
-fn rpc(agent: &ureq::Agent, url: &str, calls: &[(&str, Value)]) -> Result<Vec<Value>> {
-    let body: Vec<Value> = calls
-        .iter()
-        .enumerate()
-        .map(|(i, (method, params))| json!({"jsonrpc": "2.0", "id": i, "method": method, "params": params}))
-        .collect();
-    let reply: Value = agent.post(url).send_json(body)?.into_json()?;
-    // Anything but an array means the batch as a whole was rejected.
-    let Value::Array(mut replies) = reply else {
-        return Err(reply["error"].to_string().into());
-    };
-    replies.sort_by_key(|r| r["id"].as_u64());
-    replies
-        .into_iter()
-        .map(|mut r| match r["result"].take() {
-            Value::Null => Err(format!("rpc error: {}", r["error"]).into()),
-            result => Ok(result),
-        })
-        .collect()
-}
-
-fn str_of(value: &Value) -> Result<&str> {
-    value
-        .as_str()
-        .ok_or_else(|| format!("expected a string, got {value}").into())
-}
-
-fn hex_bytes(value: &Value) -> Result<Vec<u8>> {
-    Ok(hex::decode(str_of(value)?.trim_start_matches("0x"))?)
-}
-
-fn block_number(header: &Value) -> Result<u64> {
-    Ok(u64::from_str_radix(
-        str_of(&header["number"])?.trim_start_matches("0x"),
-        16,
-    )?)
-}
-
-fn aura_slot(header: &Value) -> Result<u64> {
-    for log in header["digest"]["logs"].as_array().into_iter().flatten() {
-        let log = str_of(log)?;
-        if log.starts_with(AURA_PRE_DIGEST) && log.len() >= 16 {
-            let slot = hex::decode(&log[log.len() - 16..])?; // u64
-            return Ok(u64::from_le_bytes(slot.as_slice().try_into()?));
-        }
-    }
-    Err(format!("no aura digest in block {}", header["number"]).into())
+    /// Also report forks where a collator's block lost against another block of its own
+    /// in the same slot. Collators do this by design on relay chain forks.
+    #[arg(long)]
+    self_forks: bool,
 }
 
 fn ss58(pubkey: &[u8], prefix: u8) -> String {
@@ -157,10 +123,30 @@ struct Chain {
     next: u64,
     /// Slot and hash of the last processed block
     prev: Option<(u64, String)>,
+    forks: ForkTracker,
+    /// Report forks between two blocks of the same slot
+    self_forks: bool,
+    /// Totals since start, for the status line
+    stats: Stats,
+    last_status: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Stats {
+    blocks: u64,
+    missed_slots: u64,
+    forks: u64,
+    self_forks: u64,
 }
 
 impl Chain {
-    fn new(&(name, url, prefix): &(&'static str, &'static str, u8), back: u64) -> Result<Self> {
+    /// `follow` also subscribes to the chain's heads to track forks.
+    fn new(
+        &(name, url, prefix): &(&'static str, &'static str, u8),
+        back: u64,
+        follow: bool,
+        self_forks: bool,
+    ) -> Result<Self> {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
             .build();
@@ -179,6 +165,10 @@ impl Chain {
             slot_ms: slot_duration_ms,
             next: 0,
             prev: None,
+            forks: ForkTracker::new(slot_duration_ms),
+            self_forks,
+            stats: Stats::default(),
+            last_status: None,
         };
         chain.next = chain.finalized_number()?.saturating_sub(back).max(1);
         info!(
@@ -187,6 +177,9 @@ impl Chain {
             slot_duration_ms,
             "watching chain"
         );
+        if follow {
+            chain.forks.follow(name, url);
+        }
         Ok(chain)
     }
 
@@ -228,17 +221,64 @@ impl Chain {
             );
             for ((number, hash), header) in numbers.zip(&hashes).zip(&headers) {
                 let slot = aura_slot(header)?;
-                debug!(chain = self.name, number, slot, hash = %hash, "finalized block");
+                let hash = str_of(hash)?;
+                debug!(chain = self.name, number, slot, hash, "finalized block");
+                // Fork detection compares hashes we compute with hashes from the node.
+                if header_hash(header)? != hash {
+                    return Err(format!("cannot reproduce the hash of block #{number}").into());
+                }
+                let seen = self.forks.seen_besides(hash);
                 if let Some((prev_slot, prev_hash)) = &self.prev {
                     if slot > prev_slot + 1 {
-                        self.report(prev_slot + 1, slot - 1, number, prev_hash)?;
+                        self.report(prev_slot + 1, slot - 1, number, prev_hash, &seen)?;
+                    }
+                    for orphan in seen.orphans_at(number) {
+                        // Same slot means same author: it competed with itself.
+                        if orphan.slot == slot && !self.self_forks {
+                            debug!(chain = self.name, number, slot, orphan = %orphan.hash, "self fork");
+                            self.stats.self_forks += 1;
+                            continue;
+                        }
+                        self.report_fork(orphan, slot, hash, prev_hash)?;
+                        self.stats.forks += 1;
                     }
                 }
-                self.prev = Some((slot, str_of(hash)?.to_string()));
+                self.forks.finalized(number);
+                if let Some((prev_slot, _)) = &self.prev {
+                    self.stats.missed_slots += slot.saturating_sub(prev_slot + 1);
+                }
+                self.stats.blocks += 1;
+                self.prev = Some((slot, hash.to_string()));
                 self.next = number + 1;
             }
+            self.log_status(finalized);
         }
+        self.log_status(finalized);
         Ok(())
+    }
+
+    /// Log where the chain stands, at most once per STATUS_INTERVAL.
+    fn log_status(&mut self, finalized: u64) {
+        if self
+            .last_status
+            .is_some_and(|at| at.elapsed() < STATUS_INTERVAL)
+        {
+            return;
+        }
+        self.last_status = Some(Instant::now());
+        let (unfinalized_heads, subscribed) = self.forks.status();
+        info!(
+            chain = self.name,
+            processed_up_to = self.next - 1,
+            finalized,
+            blocks = self.stats.blocks,
+            missed_slots = self.stats.missed_slots,
+            forks = self.stats.forks,
+            self_forks = self.stats.self_forks,
+            unfinalized_heads,
+            subscribed,
+            "status"
+        );
     }
 
     fn slot_time(&self, slot: u64) -> String {
@@ -247,9 +287,34 @@ impl Chain {
             .unwrap_or_default()
     }
 
+    /// Addresses of the authority set in the state of block `at`.
+    fn authorities(&self, at: &str) -> Result<Vec<String>> {
+        let raw = rpc(
+            &self.agent,
+            self.url,
+            &[("state_getStorage", json!([AUTHORITIES_KEY, at]))],
+        )?;
+        let raw = hex_bytes(&raw[0])?;
+        if raw.len() < 32 {
+            return Err("empty authority set".into());
+        }
+        // skips the SCALE length prefix
+        Ok(raw[raw.len() % 32..]
+            .chunks(32)
+            .map(|key| ss58(key, self.prefix))
+            .collect())
+    }
+
     /// Slots first..=last are empty; `number` is the block right after the gap and
     /// `prev_hash` the hash of the block right before it.
-    fn report(&self, first: u64, last: u64, number: u64, prev_hash: &str) -> Result<()> {
+    fn report(
+        &self,
+        first: u64,
+        last: u64,
+        number: u64,
+        prev_hash: &str,
+        seen: &Seen,
+    ) -> Result<()> {
         let name = self.name;
         let place = format!("between blocks #{} and #{number}", number - 1);
         if last - first >= MAX_GAP_LINES {
@@ -258,23 +323,45 @@ impl Chain {
             return Ok(());
         }
         // The authority set in force is the one in the state of the block before the gap.
-        let raw = rpc(
-            &self.agent,
-            self.url,
-            &[("state_getStorage", json!([AUTHORITIES_KEY, prev_hash]))],
-        )?;
-        let raw = hex_bytes(&raw[0])?;
-        let authorities: Vec<_> = raw[raw.len() % 32..].chunks(32).collect(); // skips the SCALE length prefix
-        if authorities.is_empty() {
-            return Err("empty authority set".into());
-        }
+        let authorities = self.authorities(prev_hash)?;
         for slot in first..=last {
-            let author = ss58(authorities[slot as usize % authorities.len()], self.prefix);
+            let author = &authorities[slot as usize % authorities.len()];
+            let block = match seen.missed_slot(slot) {
+                MissedSlot::Orphaned(orphan) => {
+                    format!("  orphaned block #{} {} seen", orphan.number, orphan.hash)
+                }
+                MissedSlot::NotSeen => "  no block seen".into(),
+                MissedSlot::Unknown => String::new(),
+            };
             println!(
-                "{}  {name}  MISSED slot {slot}  expected author {author}  {place}",
+                "{}  {name}  MISSED slot {slot}  expected author {author}  {place}{block}",
                 self.slot_time(slot)
             );
         }
+        Ok(())
+    }
+
+    /// `orphan` lost against the finalized block `hash` of the same height, authored in
+    /// `slot` on top of `prev_hash`.
+    fn report_fork(&self, orphan: &Head, slot: u64, hash: &str, prev_hash: &str) -> Result<()> {
+        // The set in the last finalized state; the orphan's own parent may be pruned.
+        let authorities = self.authorities(prev_hash)?;
+        let author = |slot: u64| &authorities[slot as usize % authorities.len()];
+        let parent = if orphan.parent == prev_hash {
+            "same parent".to_string()
+        } else {
+            format!("parent {}", orphan.parent)
+        };
+        println!(
+            "{}  {}  FORK at block #{}  orphaned {} (slot {}, author {}, {parent})  finalized {hash} (slot {slot}, author {})",
+            self.slot_time(orphan.slot),
+            self.name,
+            orphan.number,
+            orphan.hash,
+            orphan.slot,
+            author(orphan.slot),
+            author(slot)
+        );
         Ok(())
     }
 }
@@ -282,12 +369,13 @@ impl Chain {
 fn main() {
     let args = Args::parse();
     // Logs go to stderr so that stdout carries only the missed slot report.
-    // The level is set with RUST_LOG (default: info).
+    // Everything logs at info; RUST_LOG adds to that, e.g. RUST_LOG=missed_aura_slots=debug.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(EnvFilter::new(format!(
+            "info,{}",
+            std::env::var("RUST_LOG").unwrap_or_default()
+        )))
         .init();
     let known = || CHAINS.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
     if let Some(unknown) = args
@@ -309,11 +397,13 @@ fn main() {
         for (config, chain) in &mut chains {
             let result = match chain {
                 Some(chain) => chain.catch_up(),
-                None => Chain::new(config, args.back).and_then(|mut new| {
-                    let result = new.catch_up();
-                    *chain = Some(new);
-                    result
-                }),
+                None => Chain::new(config, args.back, !args.once, args.self_forks).and_then(
+                    |mut new| {
+                        let result = new.catch_up();
+                        *chain = Some(new);
+                        result
+                    },
+                ),
             };
             if let Err(e) = result {
                 // keep going, retry on the next poll
